@@ -1,99 +1,130 @@
-"""Washing-machine one-liner entry generator (v2, Akun 2).
+"""Washing-machine one-liner entry generator -- reviser rewrite (Akun 2).
 
 Bounty: "The Funniest Thing Your Washing Machine Would Say".
-The entry is a single line spoken by a washing machine that turns
-the owner's complaint back on the owner: the machine is drowned in
-detergent and overloaded with a week's laundry, yet it gets blamed
-when a shirt comes out smelling like a swamp.
 
-This v2 takes a completely different angle from both v1 entries
-(no sock eating, no lint-trap coin, no pink whites): the joke is
-the blame-shift, built from the machine's own drum -- the overload,
-the detergent flood, and the swamp-smelling shirt that comes out
-of the rinse.
+The machine answers back: it is the owner who stuffs a whole
+week of laundry into one drum, floods it with detergent, and then
+blames the machine when a shirt comes out smelling like a swamp.
+The joke is the blame-shift -- the fault runs from the owner to
+the drum, never the other way around.
 
-Unlike a single opaque string literal, this revision builds the
-line from its named parts -- the overload, the detergent flood,
-then the blame-flip punchline -- joins them with the exact
-punctuation the entry needs, and then proves the result is
-unchanged: ``validate_entry`` checks the length (115 characters)
-and the SHA-256 digest against the frozen reference values before
-anything is written to disk. If any fragment were edited by
-mistake, validation raises instead of producing a different entry.
+How this revision is put together (different from the builder's
+version, same finished line, byte for byte):
 
-Output contract:
-    * ``entry.txt`` is written into the directory named by the
-      ``MAKEFUN_OUTPUT_DIR`` environment variable, or ``/output``
-      when that variable is unset or empty.
-    * The file holds exactly the entry text: one line, 115
-      characters, no trailing newline, no extra whitespace.
-    * The file is written directly with ``open()`` (never a
-      temporary file plus rename, which would leave mode 0600)
-      and its mode is set to 0o644 so the grader can read it.
+* The entry is a short script of *beats*.  Each beat carries its
+  own text plus the glue that follows it (", " between beats,
+  nothing after the last one), so the punctuation lives with the
+  words it separates instead of being supplied by a join call.
+* A frozen ``EntrySpec`` records what the finished line must be:
+  115 characters and the SHA-256 digest of the scored text.
+* The digest is computed incrementally -- the hasher is fed the
+  line in small chunks -- and the spec is checked before any
+  file is touched, so a drifted beat fails loudly here.
+* ``emit`` resolves the output directory from
+  ``MAKEFUN_OUTPUT_DIR`` (falling back to ``/output``), writes
+  ``entry.txt`` directly with ``open()`` (no temporary file, no
+  rename), and sets mode 0o644 so the grader can read it.
+
+The entry text itself is unchanged: exactly one line, 115
+characters, no trailing newline.
 
 Standard library only.
 """
 
 import hashlib
 import os
+from dataclasses import dataclass
 
-# The overload: a week's laundry crammed into one drum.
-PART_OVERLOAD = "You cram in a week's laundry"
 
-# The flood: far more detergent than any drum asked for.
-PART_DETERGENT = "drown me in detergent"
+@dataclass(frozen=True)
+class Beat:
+    """One stretch of the entry plus the glue that follows it."""
 
-# The punchline: the blame-flip -- the swamp smell is the owner's
-# doing, not the machine's.
-PART_BLAME = "then blame me when your shirt comes out smelling like a swamp."
+    text: str
+    glue: str = ""
 
-# Frozen reference values for the finished entry. These describe the
-# scored text; they are checks, not inputs -- the entry is built from
-# the fragments above, and validation below proves it still matches.
-EXPECTED_LENGTH = 115
-EXPECTED_SHA256 = (
-    "2214b2297756cf1c7e6ebbcb62cab26f28bd27566f51ca3f88062eb348118fe9"
+
+@dataclass(frozen=True)
+class EntrySpec:
+    """What the finished entry line must measure up to."""
+
+    length: int
+    sha256: str
+
+
+# The script of the line, beat by beat.  Read it as the machine
+# speaking: first the overload, then the detergent flood, then the
+# blame-flip punchline.
+BEATS = (
+    Beat("You cram in a week's laundry", ", "),
+    Beat("drown me in detergent", ", "),
+    Beat("then blame me when your shirt comes out smelling like a swamp."),
 )
 
+# Frozen reference for the scored entry text.  These are checks,
+# not inputs: the line is rendered from BEATS above, and ``check``
+# proves it still matches before anything is written.
+SPEC = EntrySpec(
+    length=115,
+    sha256="2214b2297756cf1c7e6ebbcb62cab26f28bd27566f51ca3f88062eb348118fe9",
+)
 
-def assemble_entry():
-    """Join the named fragments into the single entry line.
+# Feed the hasher in slices of this many characters so the digest
+# is built incrementally rather than from one encoded blob.
+CHUNK = 16
 
-    The three parts are comma-separated, exactly as in the scored
-    text.
+DEFAULT_OUTPUT_DIR = "/output"
+
+
+def render(beats):
+    """Render the beats into the single entry line.
+
+    Each beat contributes its text followed by its own glue, so
+    the commas sit exactly where the beats say they belong.
     """
-    return ", ".join([PART_OVERLOAD, PART_DETERGENT, PART_BLAME])
+    rendered = []
+    for beat in beats:
+        rendered.append(beat.text)
+        rendered.append(beat.glue)
+    return "".join(rendered)
 
 
-def digest_of(text):
-    """Return the hex SHA-256 digest of *text* encoded as UTF-8."""
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+def digest_incremental(text):
+    """Return the hex SHA-256 digest of *text*, fed in chunks."""
+    hasher = hashlib.sha256()
+    for start in range(0, len(text), CHUNK):
+        hasher.update(text[start:start + CHUNK].encode("utf-8"))
+    return hasher.hexdigest()
 
 
-def validate_entry(text):
-    """Check *text* against the frozen length and digest.
+def check(spec, text):
+    """Prove *text* matches the frozen spec; raise otherwise.
 
-    Raises ValueError if the assembled line differs from the scored
-    entry in any way, so a bad build fails loudly here instead of
-    writing a wrong file.
+    Length is checked first, then the digest.  Either mismatch
+    means the beats drifted from the scored entry, so nothing is
+    written.
     """
-    if len(text) != EXPECTED_LENGTH:
+    if len(text) != spec.length:
         raise ValueError(
-            "entry length %d, expected %d" % (len(text), EXPECTED_LENGTH)
+            "entry length %d, expected %d" % (len(text), spec.length)
         )
-    actual = digest_of(text)
-    if actual != EXPECTED_SHA256:
+    actual = digest_incremental(text)
+    if actual != spec.sha256:
         raise ValueError(
-            "entry digest %s, expected %s" % (actual, EXPECTED_SHA256)
+            "entry digest %s, expected %s" % (actual, spec.sha256)
         )
-    return text
 
 
-def write_entry(output_dir, text):
+def resolve_output_dir():
+    """Return the output directory from the environment."""
+    return os.environ.get("MAKEFUN_OUTPUT_DIR") or DEFAULT_OUTPUT_DIR
+
+
+def emit(output_dir, text):
     """Write *text* verbatim to ``entry.txt`` inside *output_dir*.
 
-    Direct write only -- no temporary file, no rename -- followed by
-    an explicit chmod to 0o644 so the grader can read the file.
+    Direct write only -- no temporary file, no rename -- followed
+    by an explicit chmod to 0o644 so the grader can read it.
     """
     os.makedirs(output_dir, exist_ok=True)
     path = os.path.join(output_dir, "entry.txt")
@@ -103,11 +134,12 @@ def write_entry(output_dir, text):
     return path
 
 
-def main():
-    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
-    entry = validate_entry(assemble_entry())
-    write_entry(output_dir, entry)
+def run():
+    """Render, verify, and emit the entry.  Returns the file path."""
+    entry = render(BEATS)
+    check(SPEC, entry)
+    return emit(resolve_output_dir(), entry)
 
 
 if __name__ == "__main__":
-    main()
+    run()
